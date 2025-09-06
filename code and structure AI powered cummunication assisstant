@@ -1,0 +1,238 @@
+# Code Structure
+inboxsage/
+├── backend/
+│   ├── app/
+│   │   ├── _init_.py
+│   │   ├── main.py              # FastAPI app setup
+│   │   ├── models.py            # Pydantic & SQLAlchemy models
+│   │   ├── services/
+│   │   │   ├── email_service.py # Fetches & sends emails via Gmail API
+│   │   │   ├── ai_service.py    # Handles sentiment, priority, response gen
+│   │   │   └── queue_service.py # Manages Redis priority queue
+│   │   ├── routes/
+│   │   │   ├── emails.py        # API endpoints for emails
+│   │   │   └── dashboard.py     # API endpoints for analytics
+│   │   └── db.py                # Database connection
+│   ├── requirements.txt
+│   └── Dockerfile
+├── frontend/
+│   ├── next.config.js
+│   ├── app/
+│   │   ├── globals.css
+│   │   ├── layout.tsx
+│   │   ├── page.tsx             # Main dashboard page
+│   │   ├── components/          # Reusable UI components
+│   │   └── lib/                 # Utilities, API clients
+│   └── package.json
+└── docker-compose.yml
+
+# 2) Back_end Email Service
+import base64
+from google.oauth2.credentials import Credentials
+from googleapiclient.discovery import build
+from ..models import Email
+
+class GmailService:
+    def _init_(self, credentials: Credentials):
+        self.service = build('gmail', 'v1', credentials=credentials)
+
+    def get_emails(self, query: str = "subject:support OR subject:help OR subject:query OR subject:request"):
+        results = self.service.users().messages().list(userId='me', q=query).execute()
+        messages = results.get('messages', [])
+        email_list = []
+        for msg in messages:
+            msg_data = self.service.users().messages().get(userId='me', id=msg['id']).execute()
+            email_data = self._parse_message(msg_data)
+            email_list.append(email_data)
+        return email_list
+
+    def _parse_message(self, msg_data) -> Email:
+        # Extract headers and body
+        headers = msg_data['payload']['headers']
+        subject = next((h['value'] for h in headers if h['name'] == 'Subject'), 'No Subject')
+        sender = next((h['value'] for h in headers if h['name'] == 'From'), '')
+        date = next((h['value'] for h in headers if h['name'] == 'Date'), '')
+
+        # Decode the email body
+        if 'parts' in msg_data['payload']:
+            data = msg_data['payload']['parts'][0]['body']['data']
+        else:
+            data = msg_data['payload']['body']['data']
+        body = base64.urlsafe_b64decode(data).decode('utf-8')
+
+        return Email(sender=sender, subject=subject, body=body, date=date)
+
+
+# 3)Backend -Ai Service
+
+import openai
+from transformers import pipeline
+from typing import Literal
+import os
+
+openai.api_key = os.getenv("OPENAI_API_KEY")
+
+class AIService:
+    def _init_(self):
+        # Use a local model for faster, cheaper sentiment analysis
+        self.sentiment_analyzer = pipeline(
+            "sentiment-analysis",
+            model="cardiffnlp/twitter-roberta-base-sentiment",
+            tokenizer="cardiffnlp/twitter-roberta-base-sentiment"
+        )
+
+    def analyze_sentiment(self, text: str) -> Literal["POSITIVE", "NEGATIVE", "NEUTRAL"]:
+        result = self.sentiment_analyzer(text[:512])[0] # Truncate for model limits
+        # Map model output to our labels
+        mapping = {'LABEL_0': 'NEGATIVE', 'LABEL_1': 'NEUTRAL', 'LABEL_2': 'POSITIVE'}
+        return mapping.get(result['label'], 'NEUTRAL')
+
+    def determine_priority(self, text: str, sentiment: str) -> Literal["URGENT", "NOT_URGENT"]:
+        urgent_keywords = ["immediately", "asap", "critical", "urgent", "broken", "down", "cannot access", "help me"]
+        text_lower = text.lower()
+        if any(keyword in text_lower for keyword in urgent_keywords) or sentiment == "NEGATIVE":
+            return "URGENT"
+        return "NOT_URGENT"
+
+    def generate_response(self, email_body: str, context: dict) -> str:
+        """Uses OpenAI API to generate a contextual, professional response."""
+        prompt = f"""
+        You are a helpful and empathetic customer support agent. Draft a professional email response to the following customer query.
+
+        *Customer Email:*
+        {email_body}
+
+        *Context:*
+        - Sentiment: {context.get('sentiment')}
+        - Priority: {context.get('priority')}
+
+        *Instructions:*
+        1. Acknowledge the customer's issue.
+        2. Be polite, professional, and friendly.
+        3. If the sentiment is negative, add an apology for their frustration.
+        4. Do not make promises you cannot keep (like specific timelines).
+        5. Let them know our team is looking into it and will follow up soon.
+        6. Keep the response concise (3-4 sentences).
+
+        *Generated Response:*
+        """
+        try:
+            response = openai.chat.completions.create(
+                model="gpt-3.5-turbo",
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=150,
+                temperature=0.7
+            )
+            return response.choices[0].message.content.strip()
+        except Exception as e:
+            return f"Thank you for your email. We have received your request and our team is looking into it. We will get back to you shortly. [Error: AI Unavailable]"
+
+
+#4) backend-Main API Endpoint
+
+from fastapi import APIRouter, BackgroundTasks
+from ..services.email_service import GmailService
+from ..services.ai_service import AIService
+from ..services.queue_service add_to_queue
+
+router = APIRouter(prefix="/emails", tags=["emails"])
+ai_service = AIService()
+
+@router.get("/")
+async def fetch_and_process_emails(background_tasks: BackgroundTasks, credentials: dict):
+    """Fetches emails, processes them with AI, and adds to priority queue."""
+    gmail = GmailService(credentials)
+    raw_emails = gmail.get_emails()
+
+    processed_emails = []
+    for email in raw_emails:
+        # Analyze with AI
+        sentiment = ai_service.analyze_sentiment(email.body)
+        priority = ai_service.determine_priority(email.body, sentiment)
+        draft_response = ai_service.generate_response(email.body, {"sentiment": sentiment, "priority": priority})
+
+        processed_email = {
+            **email.dict(),
+            "sentiment": sentiment,
+            "priority": priority,
+            "draft_response": draft_response,
+            "status": "PENDING" # PENDING, IN_PROGRESS, RESOLVED
+        }
+        processed_emails.append(processed_email)
+        # Add to Redis Sorted Set (Priority Queue). Score: High number = higher priority.
+        score = 1 if priority == "URGENT" else 0
+        background_tasks.add_task(add_to_queue, processed_email, score)
+
+    # Save to database (pseudo-code)
+    # db.save_emails(processed_emails)
+
+    return {"message": f"Processed {len(processed_emails)} emails", "emails": processed_emails}
+
+
+# 5) Front end-Dashboard Component
+
+'use client';
+import { useState, useEffect } from 'react';
+
+interface Email {
+  id: string;
+  sender: string;
+  subject: string;
+  body: string;
+  date: string;
+  sentiment: string;
+  priority: string;
+  draft_response: string;
+}
+
+export default function EmailList() {
+  const [emails, setEmails] = useState<Email[]>([]);
+
+  useEffect(() => {
+    const fetchEmails = async () => {
+      const response = await fetch('/api/emails'); // Your backend endpoint
+      const data = await response.json();
+      setEmails(data.emails);
+    };
+    fetchEmails();
+  }, []);
+
+  const getPriorityBadge = (priority: string) => {
+    const styles = {
+      URGENT: 'bg-red-100 text-red-800',
+      'NOT_URGENT': 'bg-green-100 text-green-800',
+    };
+    return <span className={px-2 py-1 text-xs rounded-full ${styles[priority]}}>{priority}</span>;
+  };
+
+  return (
+    <div className="p-6">
+      <h2 className="text-2xl font-bold mb-4">Processed Support Emails</h2>
+      <div className="space-y-4">
+        {emails.map((email) => (
+          <div key={email.id} className="border rounded-lg p-4 bg-white shadow-sm">
+            <div className="flex justify-between items-start">
+              <div>
+                <p className="font-medium">{email.sender}</p>
+                <p className="text-lg font-semibold">{email.subject}</p>
+                <p className="text-sm text-gray-500">{new Date(email.date).toLocaleString()}</p>
+              </div>
+              <div className="flex space-x-2">
+                {getPriorityBadge(email.priority)}
+                <span className={px-2 py-1 text-xs rounded-full bg-blue-100}>{email.sentiment}</span>
+              </div>
+            </div>
+            <p className="my-2 text-gray-700">{email.body.slice(0, 150)}...</p>
+            <div className="mt-3 p-3 bg-gray-50 rounded-md">
+              <p className="text-sm font-semibold mb-1">AI Draft Response:</p>
+              <p className="text-sm">{email.draft_response}</p>
+              <button className="mt-2 bg-blue-500 hover:bg-blue-700 text-white text-xs py-1 px-2 rounded">
+                Send & Mark Resolved
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
